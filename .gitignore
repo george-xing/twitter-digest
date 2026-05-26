@@ -1,0 +1,10 @@
+**/state/
+.env
+.env.*
+!.env.example
+*.log
+*.out
+*.err
+.DS_Store
+node_modules/
+__pycache__/
