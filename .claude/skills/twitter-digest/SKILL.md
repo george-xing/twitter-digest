@@ -11,8 +11,8 @@ Twice-daily job: attach to the persistent bot Chrome on `127.0.0.1:9222`, scroll
 
 - **Browser**: long-running daemon Chrome managed by the `com.example.twitter-bot-chrome` LaunchAgent, listening on `http://127.0.0.1:9222` for CDP. Persistent user-data-dir at `$HOME/Library/Application Support/twitter-bot-chrome`. Auth state (X cookies) lives in that profile and is set by manual sign-in via the bot Chrome window — NOT by cookie import. **Never spawn a new browser-use Chrome with `--profile` or `--headed` — always attach via `--cdp-url`.**
 - **Lookback**: no time cutoff. URL dedup is the natural stop signal — a human reads until they recognize already-seen content.
-- **URL dedup**: `state/digested-urls.json` is an array of `{url, digestedAt}` entries listing every `statusUrl` actually summarized in a prior run. At extract time, drop any tweet whose `statusUrl` is in this set. After a successful run, append the URLs of summarized bullets and prune entries older than 7 days. (7d TTL is enough — X's For You almost never re-surfaces anything older than ~3 days, so URLs falling out of the dedup set won't realistically come back.)
-- **Candidate audit**: every run writes `state/candidate-audits/<runAt>.json` with every unique extracted tile that had enough structure to reason about, including selected posts, rejected posts, and hard-filtered-but-explainable posts such as promoted / already-digested / no-status-url. This is the product feedback loop for checking whether useful posts are being filtered out.
+- **URL dedup**: `state/digested-urls.json` is an array of `{url, digestedAt}` entries listing every `statusUrl` actually shipped in a prior run. At extract time, drop any tweet whose `statusUrl` is in this set. After a successful run, append only URLs whose audit row has `shipped:true` and prune entries older than 7 days. (7d TTL is enough — X's For You almost never re-surfaces anything older than ~3 days, so URLs falling out of the dedup set won't realistically come back.)
+- **Candidate audit**: every run writes `state/candidate-audits/<runAt>.json` with every unique extracted tile that had enough structure to reason about, including drafted posts, shipped posts, rejected posts, and hard-filtered-but-explainable posts such as promoted / already-digested / no-status-url. This is the product feedback loop for checking whether useful posts are being filtered out.
 - **Telegram bot token**: parse from `~/.claude/channels/telegram/.env` (key `TELEGRAM_BOT_TOKEN`).
 - **Telegram chat_id**: `$TELEGRAM_CHAT_ID`.
 - **Selection guide**: read `references/themes.md` before composing. It defines interest anchors, scoring dimensions, dynamic section behavior, and rejection reason codes. Edits to that file flow into the next digest with no other change.
@@ -155,9 +155,9 @@ The only mutating actions allowed in step 3. Apply in whatever order the observe
   - Drop entries with no `timeISO` — they're typically promoted/structurally-anomalous.
   - Drop every tweet whose `statusUrl` is in `state/digested-urls.json` — already summarized in a prior run.
 - **Soft filter at triage time**: marketing / influencer-shill content (see `references/themes.md` → "Triage rules"). Also downweight obviously stale content — if a tweet's relative timestamp is "3d" or older AND the substance is time-sensitive (e.g. a "BREAKING:" tweet from days ago, a sports score), drop it. Evergreen content (essays, opinions, references) at any age is fine if it survived URL dedup. Record soft-filter decisions in the candidate audit rather than silently discarding them.
-- **Audit filter decisions**: hard-filtered items should not enter scoring or Telegram composition, but they should appear in the candidate audit when they have a stable enough `statusUrl` / author / text to make the reason useful. Use `selected:false`, `section:null`, and `rejectionReason:"promoted"`, `"already_digested"`, `"no_status_url"`, or the matching reason code.
+- **Audit filter decisions**: hard-filtered items should not enter scoring or Telegram composition, but they should appear in the candidate audit when they have a stable enough `statusUrl` / author / text to make the reason useful. Use `selectedForDraft:false`, `shipped:false`, `section:null`, and `rejectionReason:"promoted"`, `"already_digested"`, `"no_status_url"`, or the matching reason code.
 
-**Note on URL dedup vs. triage**: only *summarized* URLs (the bullets that actually shipped) get added to `digested-urls.json`, NOT every URL we scrolled past. So a tweet that was scraped but dropped in triage one run can be re-evaluated cleanly the next run if the algo re-surfaces it — borderline content gets a second chance to make the cut. The candidate audit records the previous rejection, but it is not a dedup source.
+**Note on URL dedup vs. triage**: only *shipped* URLs (the bullets that actually reached Telegram) get added to `digested-urls.json`, NOT every URL we scrolled past. So a tweet that was scraped but dropped in triage one run can be re-evaluated cleanly the next run if the algo re-surfaces it — borderline content gets a second chance to make the cut. The candidate audit records the previous rejection, but it is not a dedup source.
 
 #### Selector reference
 
@@ -223,12 +223,22 @@ Otherwise summarize each article in 2-3 sentences. Capture `{ title, author, url
 
 Read `references/themes.md` and apply the scoring + triage rules. Do this in four passes:
 
-1. **Score every candidate before assigning a section.** For each unique tweet that survived hard extraction filters, produce integer 0-5 scores for `importance`, `novelty`, `personal_relevance`, `substance`, and `delight`. Also produce `scores.total`, `candidateLabels` (zero or more rough labels such as `AI`, `NYC`, `science`, `startup_markets`), and a short `scoreReason`. For hard-filtered rows, skip scoring and record the rejection reason.
+1. **Score every candidate before assigning a section.** For each unique tweet that survived hard extraction filters, produce integer 0-5 scores for `importance`, `novelty`, `personal_relevance`, `substance`, and `delight`. Also produce `scores.total`, `candidateLabels` (at least one rough label such as `AI`, `NYC`, `science`, `startup_markets`, unless the rejection is exactly `low_substance` or `off_topic`), and a short `scoreReason`. Labels must be meaningful enough to explain what the post was about; do not use `random`, `misc`, or `other` as the only label. `scoreReason` must explain the concrete reason for the score/rejection; do not use placeholders like `auto-labeled; not selected`. For hard-filtered rows, skip scoring and record the rejection reason.
 2. **Select the strongest posts independent of section shape.** Pick the posts that are actually useful or interesting; do not drop a strong post just because it does not fit AI / Startups / NYC / Random. Use rejection reason codes from `references/themes.md` for everything plausible but not selected.
-3. **Write the candidate audit before composing Telegram.** The audit is durable even if the Telegram send later fails, so the operator can inspect what was seen and why items were selected or rejected.
-4. **Derive dynamic sections from the selected posts.** Name sections after the actual clusters in this run. The old anchors can appear when they fit, but do not force them. Use 2-5 tweet sections, plus `📰 Long-form articles` when articles qualify.
+3. **Run a rescue pass before finalizing the draft.** Re-check rejected posts for personal utility, AI tooling/coding-agent relevance, high-signal accounts, science/health follow-ups, and anything stronger than the weakest selected item. Rescue useful oddballs into a small `Worth a skim` / `Useful odds & ends` section instead of forcing them into an old anchor.
+4. **Write the candidate audit before composing Telegram.** The audit is durable even if the Telegram send later fails, so the operator can inspect what was seen and why items were selected or rejected.
+5. **Derive dynamic sections from the selected posts.** Name sections after the actual clusters in this run. The old anchors can appear when they fit, but do not force them. Use 2-5 tweet sections, plus `📰 Long-form articles` when articles qualify.
 
-Candidate audit shape: top-level `runAt`, `dryRun`, `scrolledFor`, `rawTileCount`, `auditedTileCount`, `candidateCount`, `selectedCount`, `sectionNames`, and `candidates[]`. Each candidate should include `statusUrl`, `author`, `timeISO`, `text`, `articleLink`, `hardFiltered`, `scores` (`importance`, `novelty`, `personal_relevance`, `substance`, `delight`, `total`), `candidateLabels`, `selected`, `section`, `rejectionReason`, and `scoreReason`.
+Do not build the audit with a generic fallback pass that assigns `candidateLabels:["random"]` or `scoreReason:"auto-labeled; not selected"` to the long tail. If the candidate set is large, use concise but specific labels and reasons in batches: for example `culture` + `weak_personal_fit`, `sports` + `off_topic`, `markets` + `duplicate_topic`, `AI`/`coding_agents` + `lower_score_than_cluster`, `health` + `telegram_budget`. The audit is useful only if a rejected row is understandable without re-reading the original tweet.
+
+Candidate audit shape: top-level `runAt`, `dryRun`, `scrolledFor`, `rawTileCount`, `auditedTileCount`, `candidateCount`, `selectedForDraftCount`, `shippedCount`, `sectionNames`, `shippedUrls`, and `candidates[]`. Each candidate should include `statusUrl`, `author`, `timeISO`, `text`, `articleLink`, `hardFiltered`, `scores` (`importance`, `novelty`, `personal_relevance`, `substance`, `delight`, `total`), `candidateLabels`, `selectedForDraft`, `shipped`, `section`, `rejectionReason`, `cutReason`, and `scoreReason`.
+
+Field semantics:
+
+- `selectedForDraft:true` means the post survived triage and was intended for the digest before Telegram length / final composition cuts.
+- `shipped:true` means the post actually appears in the Telegram message. Only these URLs belong in `shippedUrls` and `SUMMARIZED_URLS_JSON`.
+- `cutReason` is required when `selectedForDraft:true` but `shipped:false` (`telegram_budget`, `article_budget`, `duplicate_topic`, etc.).
+- `rejectionReason` is for candidates never selected for the draft; leave it null for shipped posts. Use `lower_score_than_cluster` only when the candidate shares a meaningful label with a selected post and lost to stronger coverage in that same cluster. Otherwise use a specific reason such as `weak_personal_fit`, `weak_utility`, `duplicate_topic`, `off_topic`, `stale_time_sensitive`, or `telegram_budget`.
 
 Write it with an atomic temp-file replacement and prune to the last 30 audits:
 
@@ -248,6 +258,15 @@ rm -f "$AUDIT_PATH.tmp"
 
 ls -t "$AUDITS_DIR"/*.json 2>/dev/null | tail -n +31 | xargs -I {} rm -f {}
 ```
+
+After writing the audit, run the QA helper and log its output:
+
+```bash
+$TWITTER_DIGEST_ROOT/bin/lib/validate-candidate-audit.py "$AUDIT_PATH"
+AUDIT_QA_EXIT=$?
+```
+
+Exit non-zero if `AUDIT_QA_EXIT` is non-zero; that means the audit is structurally misleading (for example `shippedUrls` doesn't match `shipped:true` rows). Warnings are allowed to ship but should appear in the run log; they flag quality risks such as blank labels, collapsed scoring, high-personal-relevance rejects or cuts, selected/delivered divergence, and `lower_score_than_cluster` used outside a selected cluster.
 
 Compose HTML (NOT Markdown — Telegram's legacy Markdown breaks on `_*[` in tweet text; HTML mode is more predictable):
 
@@ -289,6 +308,15 @@ Telegram HTML supports a small whitelist: `<b>`, `<i>`, `<u>`, `<s>`, `<a href="
 
 If a dynamic section has zero items, omit it entirely. If literally no overnight content qualifies, send a single line `Nothing notable on X 🥱` instead of a multi-section empty digest.
 
+After composing, write the candidate-linked tweet bullets to `$RUN_DIR/digest.html` / `$RUN_DIR/digest.txt` and run the digest-output verifier before Telegram (or before printing in dry-run):
+
+```bash
+$TWITTER_DIGEST_ROOT/bin/lib/validate-digest-output.py "$AUDIT_PATH" "$RUN_DIR/digest.html"
+DIGEST_QA_EXIT=$?
+```
+
+Exit non-zero if `DIGEST_QA_EXIT` is non-zero. This catches stale hard-coded summary maps, `<missing summary>` placeholders, and cases where the actual composed tweet bullets diverge from `shippedUrls` / `shippedCount`. Do not send Telegram, append dedup, or advance state if this verifier fails.
+
 ### 6. Pre-send: write pending state
 
 Before calling Telegram, write `state/pending.json` so a crash mid-send leaves a recoverable trace:
@@ -297,7 +325,7 @@ Before calling Telegram, write `state/pending.json` so a crash mid-send leaves a
 PENDING=~/.claude/skills/twitter-digest/state/pending.json
 NOW=$(python3 -c "from datetime import datetime, timezone; print(datetime.now(timezone.utc).isoformat())")
 cat > "$PENDING" <<EOF
-{"runAt": "$NOW", "scrolledFor": $SCROLL_SECONDS, "tweetCount": $TWEET_COUNT, "articleCount": $ARTICLE_COUNT, "auditPath": "$AUDIT_PATH", "telegramOk": null}
+{"runAt": "$NOW", "scrolledFor": $SCROLL_SECONDS, "tweetCount": $TWEET_COUNT, "articleCount": $ARTICLE_COUNT, "auditPath": "$AUDIT_PATH", "shippedUrls": $SUMMARIZED_URLS_JSON, "telegramOk": null}
 EOF
 ```
 
@@ -346,7 +374,7 @@ LAST_SUCCESS=~/.claude/skills/twitter-digest/state/last-success.json
 DIGESTED_URLS=~/.claude/skills/twitter-digest/state/digested-urls.json
 
 # Step 8a: persist dedup FIRST.
-# $SUMMARIZED_URLS_JSON is the JSON array of statusUrls that actually shipped.
+# $SUMMARIZED_URLS_JSON is the JSON array of statusUrls whose audit rows have shipped:true.
 DEDUP_FILE="$DIGESTED_URLS" \
 DEDUP_URLS_JSON="$SUMMARIZED_URLS_JSON" \
 DEDUP_TTL_DAYS=7 \
